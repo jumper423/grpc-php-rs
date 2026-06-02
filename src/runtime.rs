@@ -1,10 +1,54 @@
 use std::sync::OnceLock;
 
-use tokio::runtime::Runtime;
+use tokio::runtime::{Builder, Runtime};
 
 use crate::error::GrpcError;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+/// A signal set containing every *asynchronously* generated signal — i.e. all
+/// signals except the synchronous CPU faults.
+///
+/// The synchronous faults (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT/SIGTRAP/SIGSYS)
+/// are deliberately left OUT: per POSIX, blocking a synchronously generated
+/// fault is undefined behaviour, and these must keep aborting the faulting
+/// thread so crash diagnostics (core dumps / kernel `segfault` lines) still work.
+fn async_signal_set() -> libc::sigset_t {
+    // SAFETY: operates only on a freshly zeroed, stack-local sigset_t.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut set);
+        for sig in [
+            libc::SIGSEGV,
+            libc::SIGBUS,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGABRT,
+            libc::SIGTRAP,
+            libc::SIGSYS,
+        ] {
+            libc::sigdelset(&mut set, sig);
+        }
+        set
+    }
+}
+
+/// Block async signals on the calling thread (a tokio runtime thread).
+///
+/// tokio worker/blocking threads are plain OS threads with no PHP TSRM context.
+/// Under a ZTS PHP build, if the kernel delivers an async signal (SIGTERM/SIGINT
+/// from `messenger:consume`'s pcntl handlers, or a process-directed `kill`) to
+/// such a thread, PHP's signal trampoline dereferences the thread-local TSRMLS
+/// cache — NULL on a foreign thread — and crashes inside `pcntl.so`
+/// (`segfault at 0`, exit 139). Blocking async signals here forces the kernel to
+/// deliver them to the PHP main thread, where the handler has a valid context.
+fn block_async_signals_on_worker() {
+    let set = async_signal_set();
+    // SAFETY: pthread_sigmask only mutates the calling thread's signal mask.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
 
 pub fn get_runtime() -> Result<&'static Runtime, GrpcError> {
     // OnceLock::get_or_try_init is unstable, so we use a two-step approach:
@@ -12,8 +56,36 @@ pub fn get_runtime() -> Result<&'static Runtime, GrpcError> {
     if let Some(rt) = RUNTIME.get() {
         return Ok(rt);
     }
-    // 2. Slow path: build a runtime and try to set it (only one thread wins)
-    let rt = Runtime::new().map_err(GrpcError::RuntimeInit)?;
+    // 2. Slow path: build a runtime and try to set it (only one thread wins).
+    //
+    // We block async signals on THIS (the calling) thread *before* building so
+    // that every thread tokio spawns — core workers (created eagerly here) and
+    // blocking-pool threads (spawned later) — inherits the blocked mask at
+    // pthread_create time. This closes the race window between thread creation
+    // and `on_thread_start` (a signal landing in that window otherwise crashes
+    // the not-yet-renamed thread in pcntl.so). The calling thread's original
+    // mask is restored immediately afterwards so the PHP main thread keeps
+    // receiving signals — pcntl handlers and Messenger's graceful shutdown run
+    // there, where the TSRM context is valid. `on_thread_start` re-applies the
+    // mask as defence-in-depth.
+    let build = {
+        let block = async_signal_set();
+        // SAFETY: pthread_sigmask only touches the calling thread's mask; we
+        // capture the previous mask and restore it before returning.
+        let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut previous);
+        }
+        let result = Builder::new_multi_thread()
+            .enable_all()
+            .on_thread_start(block_async_signals_on_worker)
+            .build();
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+        }
+        result
+    };
+    let rt = build.map_err(GrpcError::RuntimeInit)?;
     // If another thread beat us, our `rt` is dropped (harmless).
     let _ = RUNTIME.set(rt);
     RUNTIME
